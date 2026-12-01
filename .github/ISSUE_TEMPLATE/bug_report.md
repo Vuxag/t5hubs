@@ -7,7 +7,7 @@ labels: bug
 > ⚠️ KHÔNG dán license key, email mua hàng, mật khẩu hay cookie vào đây.
 
 **Phiên bản T5hubs:** (Settings → About)
-**macOS:** (vd. 15.2, Apple Silicon/Intel)
+**Hệ điều hành:** (vd. macOS 15.2 Apple Silicon / Intel, hoặc Windows 11)
 
 **Lỗi xảy ra thế nào:**
 1.
