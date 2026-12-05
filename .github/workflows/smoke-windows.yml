@@ -1,0 +1,435 @@
+name: Smoke-test Windows installer
+
+# Manual only, owner only. No push / pull_request triggers.
+# Builds the installer from the private source repo (read-only deploy key) or downloads one from
+# an existing release tag, installs it silently per-user, runs T5hubs.exe in a throwaway data dir,
+# captures 3 screenshots (main, Settings, Account), checks 60 s liveness with no crash dialogs,
+# and uploads ONLY screenshots + sanitized app log (3-day retention, zero source files).
+# After the run completes, delete its public logs via API:
+#   gh api -X DELETE repos/Vuxag/t5hubs/actions/runs/<RUN_ID>/logs
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Private source ref (branch, commit SHA, or tag) to build & test (ignored if release_tag is set)"
+        required: false
+        default: "main"
+        type: string
+      release_tag:
+        description: "Optional existing Vuxag/t5hubs release tag to download installer from instead of building"
+        required: false
+        default: ""
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: smoke-windows
+  cancel-in-progress: false
+
+jobs:
+  smoke:
+    name: Smoke-test Windows app (x64)
+    if: github.actor == github.repository_owner
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      SRC_REF: ${{ inputs.ref || 'main' }}
+      RELEASE_TAG: ${{ inputs.release_tag }}
+      CARGO_TERM_QUIET: "true"
+      CARGO_TERM_COLOR: never
+    steps:
+      - name: Validate inputs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ($env:RELEASE_TAG) {
+            if ($env:RELEASE_TAG -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$') { throw "bad release_tag" }
+            Write-Host "Mode: download release installer ($($env:RELEASE_TAG))"
+          } else {
+            if ($env:SRC_REF -notmatch '^[0-9A-Za-z._/-]+$' -or $env:SRC_REF.Contains('..') -or $env:SRC_REF.StartsWith('-')) {
+              throw "bad ref"
+            }
+            Write-Host "Mode: build from private ref ($($env:SRC_REF))"
+          }
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\smoke-installer", "$env:RUNNER_TEMP\t5-smoke-out" | Out-Null
+
+      - name: Download release installer
+        if: inputs.release_tag != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download "$RELEASE_TAG" -p "T5hubs-*-windows-x64-setup.exe" -D "$RUNNER_TEMP/smoke-installer" -R "$GITHUB_REPOSITORY"
+
+      - name: Checkout private source
+        if: inputs.release_tag == ''
+        uses: actions/checkout@v4
+        with:
+          repository: Vuxag/T5hub
+          ref: ${{ inputs.ref || 'main' }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          ssh-strict: true
+          path: src
+          persist-credentials: false
+
+      - name: Setup Rust toolchain
+        if: inputs.release_tag == ''
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Ensure NSIS
+        if: inputs.release_tag == ''
+        shell: pwsh
+        run: |
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue) -and -not (Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe")) {
+            choco install nsis -y --no-progress --limit-output | Out-Null
+          }
+
+      - name: Build installer (output suppressed) and wipe source
+        if: inputs.release_tag == ''
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Push-Location src
+          try {
+            $sha = (git rev-parse --short HEAD).Trim()
+            # Output is discarded on purpose (no source lines / paths in public logs).
+            try { ./scripts/package-windows.ps1 -Repo Vuxag/t5hubs *> $null } catch { throw "package-windows.ps1 failed (output suppressed)" }
+            $setup = Get-ChildItem -Path dist -Filter "T5hubs-*-windows-x64-setup.exe" | Where-Object { $_.Name -notlike "*-latest-*" } | Select-Object -First 1
+            if (-not $setup) { throw "installer not produced" }
+            Copy-Item -Force $setup.FullName (Join-Path "$env:RUNNER_TEMP\smoke-installer" $setup.Name)
+            Write-Host "Built $($setup.Name) ($($setup.Length) bytes) from $sha"
+            [IO.File]::WriteAllText("$env:RUNNER_TEMP\smoke-installer\build-meta.txt", "ref=$($env:SRC_REF)`ncommit=$sha`ninstaller=$($setup.Name)`n")
+          } finally {
+            Pop-Location
+            Remove-Item -Recurse -Force src -ErrorAction SilentlyContinue
+          }
+
+      - name: Ensure source directory removed
+        if: always()
+        shell: pwsh
+        run: |
+          if (Test-Path src) { Remove-Item -Recurse -Force src -ErrorAction SilentlyContinue }
+
+      - name: Silent per-user install
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $setup = Get-ChildItem -Path "$env:RUNNER_TEMP\smoke-installer" -Filter "T5hubs-*-windows-x64-setup.exe" | Select-Object -First 1
+          if (-not $setup) { throw "No installer found in smoke-installer" }
+          Write-Host "Installing $($setup.Name) silently (/S)..."
+          $p = Start-Process -FilePath $setup.FullName -ArgumentList "/S" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "NSIS silent install failed with exit code $($p.ExitCode)" }
+          $instDir = Join-Path $env:LOCALAPPDATA "Programs\T5hubs"
+          $exe = Join-Path $instDir "T5hubs.exe"
+          $uninst = Join-Path $instDir "Uninstall.exe"
+          $manifest = Join-Path $instDir "decorations\manifest.json"
+          if (-not (Test-Path $exe)) { throw "Missing installed binary: T5hubs.exe" }
+          if (-not (Test-Path $uninst)) { throw "Missing uninstaller: Uninstall.exe" }
+          if (-not (Test-Path $manifest)) { throw "Missing decorations\manifest.json" }
+          if (-not (Test-Path "HKCU:\Software\Classes\t5hub")) { throw "Missing t5hub:// protocol registration" }
+          Write-Host "Installed OK: T5hubs.exe ($((Get-Item $exe).Length) bytes), Uninstall.exe, decorations, t5hub:// registry"
+
+      - name: Launch, screenshot, and 60 s liveness smoke test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $drawingRefs = @([System.Drawing.Bitmap].Assembly.Location, [System.Drawing.Color].Assembly.Location) | Select-Object -Unique
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Collections.Generic;
+          using System.Drawing;
+          using System.Runtime.InteropServices;
+          using System.Text;
+
+          public static class SmokeWin32 {
+            [StructLayout(LayoutKind.Sequential)]
+            public struct RECT { public int Left, Top, Right, Bottom; }
+
+            public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+            [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+            [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
+            [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+            [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr hWnd, int X, int Y, int nWidth, int nHeight, bool bRepaint);
+            [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+            [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+            [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+            [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+            [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+            [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+            [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hWnd, IntPtr hdcBlt, uint nFlags);
+
+            public static IntPtr FindMainWindow(uint pid) {
+              IntPtr found = IntPtr.Zero;
+              EnumWindows((h, l) => {
+                if (!IsWindowVisible(h)) return true;
+                uint wpid; GetWindowThreadProcessId(h, out wpid);
+                if (wpid != pid) return true;
+                RECT r; GetWindowRect(h, out r);
+                if ((r.Right - r.Left) >= 300 && (r.Bottom - r.Top) >= 200) { found = h; return false; }
+                return true;
+              }, IntPtr.Zero);
+              return found;
+            }
+
+            public static List<string> ListVisibleWindows(IntPtr ignoreHwnd) {
+              var list = new List<string>();
+              EnumWindows((h, l) => {
+                if (h == ignoreHwnd || !IsWindowVisible(h)) return true;
+                var tb = new StringBuilder(256); GetWindowText(h, tb, tb.Capacity);
+                var cb = new StringBuilder(128); GetClassName(h, cb, cb.Capacity);
+                string t = tb.ToString().Trim();
+                string c = cb.ToString().Trim();
+                if (t.Length > 0 || c == "#32770") list.Add(c + "|" + t);
+                return true;
+              }, IntPtr.Zero);
+              return list;
+            }
+
+            public static int SampleUniqueColors(Bitmap bmp) {
+              var set = new HashSet<int>();
+              int sx = Math.Max(1, bmp.Width / 24);
+              int sy = Math.Max(1, bmp.Height / 24);
+              for (int y = 0; y < bmp.Height; y += sy) {
+                for (int x = 0; x < bmp.Width; x += sx) {
+                  set.Add(bmp.GetPixel(x, y).ToArgb());
+                }
+              }
+              return set.Count;
+            }
+
+            public static Bitmap CapturePrintWindow(IntPtr hWnd, int w, int h) {
+              var bmp = new Bitmap(w, h);
+              using (var g = Graphics.FromImage(bmp)) {
+                IntPtr hdc = g.GetHdc();
+                try { PrintWindow(hWnd, hdc, 2); } finally { g.ReleaseHdc(hdc); }
+              }
+              return bmp;
+            }
+          }
+          '@ -ReferencedAssemblies $drawingRefs
+
+          $exe = Join-Path $env:LOCALAPPDATA "Programs\T5hubs\T5hubs.exe"
+          $smokeDir = Join-Path $env:RUNNER_TEMP "t5-smoke-data"
+          $outDir = Join-Path $env:RUNNER_TEMP "t5-smoke-out"
+          Remove-Item -Recurse -Force $smokeDir -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $smokeDir, $outDir | Out-Null
+
+          $env:T5_SNAPSHOT_DIR = $smokeDir
+          $env:T5_QA_DATA_DIR = Join-Path $smokeDir "test-data"
+          $env:T5_PIPE_NAME = "smoke-$($env:GITHUB_RUN_ID)"
+          $env:T5_WIN_SMOKE = "1"
+
+          $stdoutLog = Join-Path $smokeDir "stdout.log"
+          $stderrLog = Join-Path $smokeDir "stderr.log"
+          $summary = New-Object System.Collections.Generic.List[string]
+          $failed = $false
+          $failReason = ""
+          $hwnd = [IntPtr]::Zero
+          $t0 = Get-Date
+
+          function Capture-Shot([string]$Path, [IntPtr]$WinHwnd) {
+            $vs = [System.Windows.Forms.SystemInformation]::VirtualScreen
+            $x = $vs.Left; $y = $vs.Top; $w = $vs.Width; $h = $vs.Height
+            if ($WinHwnd -ne [IntPtr]::Zero) {
+              [void][SmokeWin32]::ShowWindow($WinHwnd, 5)
+              [void][SmokeWin32]::BringWindowToTop($WinHwnd)
+              [void][SmokeWin32]::SetForegroundWindow($WinHwnd)
+              Start-Sleep -Milliseconds 350
+              $r = New-Object SmokeWin32+RECT
+              if ([SmokeWin32]::GetWindowRect($WinHwnd, [ref]$r)) {
+                $rx = [Math]::Max($vs.Left, $r.Left)
+                $ry = [Math]::Max($vs.Top, $r.Top)
+                $rr = [Math]::Min($vs.Right, $r.Right)
+                $rb = [Math]::Min($vs.Bottom, $r.Bottom)
+                if (($rr - $rx) -ge 300 -and ($rb - $ry) -ge 200) {
+                  $x = $rx; $y = $ry; $w = $rr - $rx; $h = $rb - $ry
+                }
+              }
+            }
+            $bmp = New-Object System.Drawing.Bitmap $w, $h
+            $g = [System.Drawing.Graphics]::FromImage($bmp)
+            $g.CopyFromScreen($x, $y, 0, 0, $bmp.Size)
+            $g.Dispose()
+            $colors = [SmokeWin32]::SampleUniqueColors($bmp)
+            if ($colors -le 3 -and $WinHwnd -ne [IntPtr]::Zero) {
+              $pw = [SmokeWin32]::CapturePrintWindow($WinHwnd, $w, $h)
+              $pwColors = [SmokeWin32]::SampleUniqueColors($pw)
+              if ($pwColors -gt $colors) { $bmp.Dispose(); $bmp = $pw; $colors = $pwColors } else { $pw.Dispose() }
+            }
+            $bmp.Save($Path, [System.Drawing.Imaging.ImageFormat]::Png)
+            $bmp.Dispose()
+            return @{ Width = $w; Height = $h; Colors = $colors; Bytes = (Get-Item $Path).Length }
+          }
+
+          function Send-SmokeCmd([string]$Cmd, [int]$TimeoutSec = 8) {
+            $ack = Join-Path $smokeDir "smoke-ack.txt"
+            Remove-Item -Force $ack -ErrorAction SilentlyContinue
+            [IO.File]::WriteAllText((Join-Path $smokeDir "smoke-cmd.txt"), "$Cmd`n")
+            $dl = (Get-Date).AddSeconds($TimeoutSec)
+            while ((Get-Date) -lt $dl) {
+              if (Test-Path $ack) {
+                $got = (Get-Content $ack -Raw -ErrorAction SilentlyContinue)
+                if ($got -and $got.Trim() -eq $Cmd) { return $true }
+              }
+              Start-Sleep -Milliseconds 150
+            }
+            return $false
+          }
+
+          function Check-CrashDialogs([IntPtr]$MainHwnd) {
+            $wer = Get-Process -Name WerFault, WerFaultSecure, dwwin -ErrorAction SilentlyContinue
+            if ($wer) { return "Windows Error Reporting process detected: $($wer.Name -join ',')" }
+            $wins = [SmokeWin32]::ListVisibleWindows($MainHwnd)
+            foreach ($entry in $wins) {
+              $parts = $entry.Split('|', 2)
+              $cls = $parts[0]; $title = if ($parts.Length -gt 1) { $parts[1] } else { "" }
+              if ($title -match '(?i)(stopped working|application error|fatal error|unhandled exception|assertion failed|runtime error|windows protected your pc|smartscreen)') {
+                return "Crash/error dialog detected: class=$cls title=$title"
+              }
+              if ($cls -eq "#32770" -and $title -match '(?i)(t5hub|error|crash|fault|warning|exception)') {
+                return "Win32 dialog detected: class=$cls title=$title"
+              }
+            }
+            return $null
+          }
+
+          $proc = Start-Process -FilePath $exe -PassThru -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog
+          $summary.Add("pid=$($proc.Id)")
+          $vs0 = [System.Windows.Forms.SystemInformation]::VirtualScreen
+          $wa0 = [System.Windows.Forms.SystemInformation]::WorkingArea
+          $summary.Add("screen=$($vs0.Width)x$($vs0.Height) working_area=$($wa0.Width)x$($wa0.Height)")
+
+          try {
+            # Wait for smoke-ready.txt (up to 30 s) or 20 s fallback if older binary without hook.
+            $readyFile = Join-Path $smokeDir "smoke-ready.txt"
+            $hookReady = $false
+            $readyDeadline = $t0.AddSeconds(30)
+            while ((Get-Date) -lt $readyDeadline) {
+              $proc.Refresh()
+              if ($proc.HasExited) { throw "T5hubs.exe exited early before UI ready (exit code $($proc.ExitCode))" }
+              if ($hwnd -eq [IntPtr]::Zero) { $hwnd = [SmokeWin32]::FindMainWindow([uint32]$proc.Id) }
+              if (Test-Path $readyFile) { $hookReady = $true; break }
+              Start-Sleep -Milliseconds 250
+            }
+            $readySec = [Math]::Round(((Get-Date) - $t0).TotalSeconds, 1)
+            $summary.Add("ui_ready=$hookReady at=${readySec}s")
+
+            # Locate window handle (retry briefly) and fit within runner desktop if needed so screenshots never clip.
+            for ($i = 0; $i -lt 20 -and $hwnd -eq [IntPtr]::Zero; $i++) {
+              $hwnd = [SmokeWin32]::FindMainWindow([uint32]$proc.Id)
+              if ($hwnd -eq [IntPtr]::Zero) { Start-Sleep -Milliseconds 250 }
+            }
+            if ($hwnd -eq [IntPtr]::Zero) { throw "No visible main window found for T5hubs.exe" }
+            $wr = New-Object SmokeWin32+RECT
+            [void][SmokeWin32]::GetWindowRect($hwnd, [ref]$wr)
+            $targetW = [Math]::Min(1280, $wa0.Width)
+            $targetH = [Math]::Min(820, $wa0.Height)
+            if (($wr.Right - $wr.Left) -gt $wa0.Width -or ($wr.Bottom - $wr.Top) -gt $wa0.Height -or $wr.Left -lt 0 -or $wr.Top -lt 0) {
+              [void][SmokeWin32]::MoveWindow($hwnd, $wa0.Left, $wa0.Top, $targetW, $targetH, $true)
+              Start-Sleep -Milliseconds 500
+            }
+
+            if ($hookReady) {
+              $ackSkip = Send-SmokeCmd "skip_welcome" 8
+              $summary.Add("skip_welcome_ack=$ackSkip")
+            }
+
+            # Wait until at least 20 s after launch before main-window screenshot.
+            while (((Get-Date) - $t0).TotalSeconds -lt 20) {
+              $proc.Refresh()
+              if ($proc.HasExited) { throw "T5hubs.exe exited during 20 s settle (exit code $($proc.ExitCode))" }
+              $crash = Check-CrashDialogs $hwnd
+              if ($crash) { throw $crash }
+              Start-Sleep -Seconds 1
+            }
+
+            $s1 = Capture-Shot (Join-Path $outDir "01-main.png") $hwnd
+            $summary.Add("shot_01_main=$($s1.Width)x$($s1.Height) colors=$($s1.Colors) bytes=$($s1.Bytes)")
+
+            if ($hookReady) {
+              $ackSet = Send-SmokeCmd "settings:general" 8
+              Start-Sleep -Milliseconds 2500
+              $s2 = Capture-Shot (Join-Path $outDir "02-settings.png") $hwnd
+              $summary.Add("shot_02_settings=ack:$ackSet $($s2.Width)x$($s2.Height) colors=$($s2.Colors) bytes=$($s2.Bytes)")
+
+              $ackAcc = Send-SmokeCmd "settings:account" 8
+              Start-Sleep -Milliseconds 2500
+              $s3 = Capture-Shot (Join-Path $outDir "03-account.png") $hwnd
+              $summary.Add("shot_03_account=ack:$ackAcc $($s3.Width)x$($s3.Height) colors=$($s3.Colors) bytes=$($s3.Bytes)")
+            }
+
+            # Stay alive until at least 60 s after launch, polling every 2 s for crashes/dialogs.
+            while (((Get-Date) - $t0).TotalSeconds -lt 60) {
+              $proc.Refresh()
+              if ($proc.HasExited) { throw "T5hubs.exe exited before 60 s (at $([Math]::Round(((Get-Date)-$t0).TotalSeconds,1))s, exit code $($proc.ExitCode))" }
+              $crash = Check-CrashDialogs $hwnd
+              if ($crash) {
+                [void](Capture-Shot (Join-Path $outDir "crash-dialog.png") ([IntPtr]::Zero))
+                throw $crash
+              }
+              Start-Sleep -Seconds 2
+            }
+
+            $proc.Refresh()
+            $aliveSec = [Math]::Round(((Get-Date) - $t0).TotalSeconds, 1)
+            $ramMb = [Math]::Round($proc.WorkingSet64 / 1MB, 1)
+            $wvCount = @(Get-Process -Name msedgewebview2 -ErrorAction SilentlyContinue).Count
+            $summary.Add("liveness=PASS uptime=${aliveSec}s working_set_mb=$ramMb webview2_procs=$wvCount crash_dialogs=0")
+
+            # Graceful shutdown
+            if ($hookReady) { [void](Send-SmokeCmd "quit" 6) }
+            if (-not $proc.WaitForExit(10000)) { $proc.Kill(); $proc.WaitForExit(5000) }
+            $summary.Add("exit_code=$($proc.ExitCode)")
+          } catch {
+            $failed = $true
+            $failReason = $_.Exception.Message
+            $summary.Add("RESULT=FAIL reason=$failReason")
+            if (-not $proc.HasExited) { try { $proc.Kill(); $proc.WaitForExit(5000) } catch {} }
+          }
+
+          # Check Windows Application Event Log for any crash events referencing T5hubs.
+          $evHits = @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; StartTime = $t0.AddSeconds(-5); ProviderName = 'Application Error', 'Windows Error Reporting' } -ErrorAction SilentlyContinue | Where-Object { $_.Message -match 'T5hubs' })
+          $summary.Add("event_log_crashes=$($evHits.Count)")
+          if ($evHits.Count -gt 0) {
+            $failed = $true
+            if (-not $failReason) { $failReason = "Application Event Log recorded $($evHits.Count) T5hubs crash event(s)" }
+          }
+
+          # Collect sanitized app log (stdout + stderr).
+          $appLog = New-Object System.Collections.Generic.List[string]
+          if (Test-Path "$env:RUNNER_TEMP\smoke-installer\build-meta.txt") {
+            $appLog.Add("=== build ===")
+            $appLog.Add((Get-Content "$env:RUNNER_TEMP\smoke-installer\build-meta.txt" -Raw).Trim())
+          }
+          $appLog.Add("=== stderr ===")
+          if (Test-Path $stderrLog) { $appLog.Add((Get-Content $stderrLog -Raw -ErrorAction SilentlyContinue)) }
+          $appLog.Add("=== stdout ===")
+          if (Test-Path $stdoutLog) { $appLog.Add((Get-Content $stdoutLog -Raw -ErrorAction SilentlyContinue)) }
+          if ($evHits.Count -gt 0) {
+            $appLog.Add("=== event-log ===")
+            foreach ($ev in $evHits) { $appLog.Add("[$($ev.TimeCreated)] $($ev.ProviderName): $($ev.Message)") }
+          }
+          [IO.File]::WriteAllText((Join-Path $outDir "app.log"), ($appLog -join "`n"), (New-Object System.Text.UTF8Encoding($false)))
+
+          if (-not $failed) { $summary.Add("RESULT=PASS") }
+          [IO.File]::WriteAllText((Join-Path $outDir "smoke-summary.txt"), (($summary -join "`n") + "`n"), (New-Object System.Text.UTF8Encoding($false)))
+          Write-Host ($summary -join "`n")
+
+          # Clean throwaway data dir
+          Remove-Item -Recurse -Force $smokeDir -ErrorAction SilentlyContinue
+          if ($failed) { throw "Smoke test failed: $failReason" }
+
+      - name: Upload smoke artifacts (screenshots + app log only, 3-day retention)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-smoke-artifacts
+          path: ${{ runner.temp }}/t5-smoke-out
+          retention-days: 3
+          if-no-files-found: warn
