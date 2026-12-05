@@ -138,11 +138,8 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-          $drawingRefs = @([System.Drawing.Bitmap].Assembly.Location, [System.Drawing.Color].Assembly.Location) | Select-Object -Unique
           Add-Type -TypeDefinition @'
           using System;
-          using System.Collections.Generic;
-          using System.Drawing;
           using System.Runtime.InteropServices;
           using System.Text;
 
@@ -177,42 +174,21 @@ jobs:
               return found;
             }
 
-            public static List<string> ListVisibleWindows(IntPtr ignoreHwnd) {
-              var list = new List<string>();
+            public static string ListVisibleWindowsRaw(IntPtr ignoreHwnd) {
+              var sb = new StringBuilder();
               EnumWindows((h, l) => {
                 if (h == ignoreHwnd || !IsWindowVisible(h)) return true;
                 var tb = new StringBuilder(256); GetWindowText(h, tb, tb.Capacity);
                 var cb = new StringBuilder(128); GetClassName(h, cb, cb.Capacity);
                 string t = tb.ToString().Trim();
                 string c = cb.ToString().Trim();
-                if (t.Length > 0 || c == "#32770") list.Add(c + "|" + t);
+                if (t.Length > 0 || c == "#32770") sb.Append(c).Append('|').Append(t).Append('\n');
                 return true;
               }, IntPtr.Zero);
-              return list;
-            }
-
-            public static int SampleUniqueColors(Bitmap bmp) {
-              var set = new HashSet<int>();
-              int sx = Math.Max(1, bmp.Width / 24);
-              int sy = Math.Max(1, bmp.Height / 24);
-              for (int y = 0; y < bmp.Height; y += sy) {
-                for (int x = 0; x < bmp.Width; x += sx) {
-                  set.Add(bmp.GetPixel(x, y).ToArgb());
-                }
-              }
-              return set.Count;
-            }
-
-            public static Bitmap CapturePrintWindow(IntPtr hWnd, int w, int h) {
-              var bmp = new Bitmap(w, h);
-              using (var g = Graphics.FromImage(bmp)) {
-                IntPtr hdc = g.GetHdc();
-                try { PrintWindow(hWnd, hdc, 2); } finally { g.ReleaseHdc(hdc); }
-              }
-              return bmp;
+              return sb.ToString();
             }
           }
-          '@ -ReferencedAssemblies $drawingRefs
+          '@
 
           $exe = Join-Path $env:LOCALAPPDATA "Programs\T5hubs\T5hubs.exe"
           $smokeDir = Join-Path $env:RUNNER_TEMP "t5-smoke-data"
@@ -232,6 +208,26 @@ jobs:
           $failReason = ""
           $hwnd = [IntPtr]::Zero
           $t0 = Get-Date
+
+          function Sample-UniqueColors([System.Drawing.Bitmap]$Bmp) {
+            $set = New-Object 'System.Collections.Generic.HashSet[int]'
+            $sx = [Math]::Max(1, [int]($Bmp.Width / 24))
+            $sy = [Math]::Max(1, [int]($Bmp.Height / 24))
+            for ($py = 0; $py -lt $Bmp.Height; $py += $sy) {
+              for ($px = 0; $px -lt $Bmp.Width; $px += $sx) {
+                [void]$set.Add($Bmp.GetPixel($px, $py).ToArgb())
+              }
+            }
+            return $set.Count
+          }
+
+          function Capture-PrintWindow([IntPtr]$WinHwnd, [int]$W, [int]$H) {
+            $pwBmp = New-Object System.Drawing.Bitmap $W, $H
+            $pwG = [System.Drawing.Graphics]::FromImage($pwBmp)
+            $hdc = $pwG.GetHdc()
+            try { [void][SmokeWin32]::PrintWindow($WinHwnd, $hdc, 2) } finally { $pwG.ReleaseHdc($hdc); $pwG.Dispose() }
+            return $pwBmp
+          }
 
           function Capture-Shot([string]$Path, [IntPtr]$WinHwnd) {
             $vs = [System.Windows.Forms.SystemInformation]::VirtualScreen
@@ -256,10 +252,10 @@ jobs:
             $g = [System.Drawing.Graphics]::FromImage($bmp)
             $g.CopyFromScreen($x, $y, 0, 0, $bmp.Size)
             $g.Dispose()
-            $colors = [SmokeWin32]::SampleUniqueColors($bmp)
+            $colors = Sample-UniqueColors $bmp
             if ($colors -le 3 -and $WinHwnd -ne [IntPtr]::Zero) {
-              $pw = [SmokeWin32]::CapturePrintWindow($WinHwnd, $w, $h)
-              $pwColors = [SmokeWin32]::SampleUniqueColors($pw)
+              $pw = Capture-PrintWindow $WinHwnd $w $h
+              $pwColors = Sample-UniqueColors $pw
               if ($pwColors -gt $colors) { $bmp.Dispose(); $bmp = $pw; $colors = $pwColors } else { $pw.Dispose() }
             }
             $bmp.Save($Path, [System.Drawing.Imaging.ImageFormat]::Png)
@@ -285,7 +281,8 @@ jobs:
           function Check-CrashDialogs([IntPtr]$MainHwnd) {
             $wer = Get-Process -Name WerFault, WerFaultSecure, dwwin -ErrorAction SilentlyContinue
             if ($wer) { return "Windows Error Reporting process detected: $($wer.Name -join ',')" }
-            $wins = [SmokeWin32]::ListVisibleWindows($MainHwnd)
+            $rawWins = [SmokeWin32]::ListVisibleWindowsRaw($MainHwnd)
+            $wins = if ($rawWins) { $rawWins -split "`n" | Where-Object { $_ } } else { @() }
             foreach ($entry in $wins) {
               $parts = $entry.Split('|', 2)
               $cls = $parts[0]; $title = if ($parts.Length -gt 1) { $parts[1] } else { "" }
