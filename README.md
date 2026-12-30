@@ -5,11 +5,11 @@
   </picture>
 </p>
 
-<p align="center"><b>Keep 15+ daily web apps calm in one desktop window.</b><br>Isolated local cookie profiles, Smart App Sleep, and free built-in ad blocking for macOS &amp; Windows.</p>
+<p align="center"><b>Keep 15+ daily web apps calm in one desktop window.</b><br>Isolated local cookie profiles, Smart App Sleep, and free built-in ad blocking on Mac.</p>
 
 <p align="center"><img alt="T5hubs" src="brand/t5hubs-banner.png" width="720"></p>
 
-**T5hubs** is a native desktop workspace app for **macOS 12+ (Apple Silicon)** and **Windows 10/11 (64-bit)**. Every profile runs inside its own local cookie store on your computer (`One Profile = One Cookie Store`) with 3 memory-saving sleep modes (`Eco`, `Balanced`, `Performance`), cross-app Quick Snippets, and free built-in ad blocking.
+**T5hubs** is a native desktop workspace app for **macOS 14+ (Apple Silicon)** and **Windows 10/11 (64-bit)**. Every profile runs inside its own local cookie store on your computer (`One Profile = One Cookie Store`) with 3 memory-saving sleep modes (`Eco`, `Balanced`, `Performance`), cross-app Quick Snippets, and free built-in ad blocking on Mac.
 
 ## Quick Install (SHA-256 Verified)
 
