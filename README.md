@@ -35,7 +35,7 @@ Install T5hubs on this computer.
 2. Read the official install script and tell me briefly what it does:
    Mac: https://t5hubs.com/install.sh
    Windows: https://t5hubs.com/install.ps1
-3. If T5hubs is open, ask me to quit it.
+3. If T5hubs is running, ask me to quit it. On Windows it keeps running after its window is closed: right-click its icon next to the clock, then Quit T5hubs.
 4. Run the script:
    Mac (Terminal): curl -fsSL https://t5hubs.com/install.sh | sh
    Windows (PowerShell): irm https://t5hubs.com/install.ps1 | iex
