@@ -25,6 +25,26 @@ curl -fsSL https://t5hubs.com/install.sh | sh
 irm https://t5hubs.com/install.ps1 | iex
 ```
 
+## Install with an AI Agent
+
+Using Claude Code, Codex, Cursor or another AI agent that can run commands on your computer? Paste this:
+
+```text
+Install T5hubs on this computer.
+1. Check the system first. T5hubs needs macOS 14 or later on Apple Silicon, or 64-bit Windows 10/11. On anything else, stop and tell me.
+2. Read the official install script and tell me briefly what it does:
+   Mac: https://t5hubs.com/install.sh
+   Windows: https://t5hubs.com/install.ps1
+3. If T5hubs is open, ask me to quit it.
+4. Run the script:
+   Mac (Terminal): curl -fsSL https://t5hubs.com/install.sh | sh
+   Windows (PowerShell): irm https://t5hubs.com/install.ps1 | iex
+   Do not use sudo or administrator rights, and do not turn off any system protection. If the script fails, stop and show me the error.
+5. Tell me which version was installed and how to open it.
+```
+
+The script downloads the official installer and checks its SHA-256 before installing. The same prompt updates T5hubs to the latest version.
+
 ## Manual Download & Issue Tracker
 
 - Website: [https://t5hubs.com](https://t5hubs.com)
